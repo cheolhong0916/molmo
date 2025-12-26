@@ -1,0 +1,52 @@
+{
+  "metrics": {
+    "predictions": "predictions-text_vqa-validation/text_vqa-predictions.html",
+    "vqa_score": 0.8200666308403015
+  },
+  "date": "12/24/2025, 05:37:18",
+  "eval_config": {
+    "label": "text_vqa",
+    "data": {
+      "paths": null,
+      "dataset": "text_vqa",
+      "mixture": null,
+      "root_size_mixture": null,
+      "split": "validation",
+      "seed": null,
+      "shuffle_messages": true,
+      "pad": "to_max",
+      "sequence_length": 1536,
+      "shuffle": true,
+      "for_inference": true,
+      "multi_modal": "torch",
+      "num_workers": 2,
+      "drop_last": true,
+      "pin_memory": true,
+      "prefetch_factor": null,
+      "persistent_workers": false,
+      "timeout": 0
+    },
+    "device_eval_batch_size": null,
+    "subset_num_batches": null,
+    "max_examples": -1,
+    "max_new_tokens": 12,
+    "mm_evaluator": {
+      "n_to_log": 4,
+      "num_wandb_examples": 300,
+      "save_predictions": "_default",
+      "save_tokens": false,
+      "vqa_eval": "vqa_score",
+      "pointing_eval": false,
+      "count_eval": false,
+      "point_count_eval": false,
+      "android_eval": false,
+      "clock_eval": false,
+      "clock_bench_eval": false,
+      "math_vista_eval": false
+    },
+    "save_dir": null,
+    "save_to_checkpoint_dir": true,
+    "eval_name": null,
+    "skip_if_metrics_cached": true
+  }
+}

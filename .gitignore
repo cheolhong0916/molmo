@@ -56,3 +56,8 @@ site/
 /wandb/
 /scratch/
 core
+
+debug*
+output*
+Molmo-7B-*
+molmo_data

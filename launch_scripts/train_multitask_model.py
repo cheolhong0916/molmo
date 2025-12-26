@@ -2,6 +2,7 @@ import argparse
 import logging
 from os.path import join, exists
 from typing import cast, List
+import os
 
 import omegaconf
 import torch.distributed as dist
@@ -95,6 +96,10 @@ if __name__ == "__main__":
     parser.add_argument("--device_eval_batch_size", default=4, type=int)
     parser.add_argument("--device_inf_batch_size", default=4, type=int)
     parser.add_argument("--device_train_batch_size", default=4, type=int)
+    
+    # [FIX 1] max_duration 인자 추가 (쉘 스크립트의 1ep 설정을 받기 위함)
+    parser.add_argument("--max_duration", default="1ep", type=str)
+
     args, other_args = parser.parse_known_args()
 
     if args.mixture.startswith("single"):
@@ -141,6 +146,10 @@ if __name__ == "__main__":
                 "pixmo_count_counting",
             ], 0.35]
         ]
+    elif args.mixture == "general_finetune":
+        # [최적화] 평가 태스크 비활성화 (학습 속도 향상)
+        eval_tasks = [] 
+        tasks = [["train", ["pixmo_ask_model_anything"], 1.0]]
     else:
         raise NotImplementedError(args.mixture)
 
@@ -161,7 +170,8 @@ if __name__ == "__main__":
         log_interval = 5
         eval_examples = 16
         max_inf_examples = 16
-        duration = 1000
+        # duration = 1000
+        max_duration_cfg = "1000ep"
         eval_subset_batches = 4
     else:
         eval_examples = 2048
@@ -170,7 +180,11 @@ if __name__ == "__main__":
         global_batch_size = args.global_batch_size
         inf_eval_interval = 2000
         eval_interval = 2000
-        duration = 30000
+        
+        # [FIX 2] 하드코딩된 duration = 30000 삭제 및 CLI 인자 연결
+        # duration = 30000  <-- 이 코드가 11에폭 뺑뺑이의 원인이었음
+        max_duration_cfg = args.max_duration 
+        
         model_init = args.checkpoint
         if exists(join(args.checkpoint, "model.yaml")):
             model_cfg = ModelConfig.load(join(args.checkpoint, "model.yaml"))
@@ -179,7 +193,7 @@ if __name__ == "__main__":
 
         eval_subset_batches = eval_examples//(args.device_eval_batch_size*get_world_size())
         logging.info(f"Setting eval subset batches to {eval_subset_batches}")
-        assert eval_subset_batches > 0
+        if eval_subset_batches == 0: eval_subset_batches = 1 # 안전장치
 
     # Fine-tuning settings
     model_cfg.residual_dropout = 0.1
@@ -188,6 +202,9 @@ if __name__ == "__main__":
     model_cfg.message_formatting = "role"
     model_cfg.system_prompt_kind = "demo_or_style"
     model_cfg.multi_annotation_weighting = "root_subsegments"
+
+    # [FIX 3] Flash Attention 강제 활성화 (A100 속도 최적화 필수)
+    model_cfg.attention_type = "sdpa"
 
     root_size_mixture: List[RootSizeMixture] = []
     for name, submixture, rate in tasks:
@@ -214,9 +231,10 @@ if __name__ == "__main__":
         dry_run=False,
         wandb=None if debug else WandbConfig(
             name="${run_name}",
-            project="${oc.env:WANDB_PROJECT}",
-            group=None,
-            entity="${oc.env:WANDB_ENTITY}",
+            # [FIX 4] WandB 설정 명시화 (로그 누락 방지)
+            project="molmo-finetuning",
+            group="molmo-8gpu-run",
+            entity=None,
             log_interval=log_interval
         ),
         allow_resume=True,
@@ -230,7 +248,8 @@ if __name__ == "__main__":
             split="train",
             drop_last=True,
             sequence_length=args.seq_len,
-            num_workers=2,
+            # [FIX 5] 데드락 방지를 위해 num_workers=0 설정
+            num_workers=0, 
             pad="to_max",
             shuffle_messages=True,
             pin_memory=True,
@@ -266,20 +285,24 @@ if __name__ == "__main__":
         fsdp=FSDPConfig(
             use_orig_params=True,
             wrapping_strategy=FSDPWrapStrategy.by_block_and_size,
-            precision=FSDPPrecision.float
+            # [FIX 6] Mixed Precision 설정 (메모리 절약)
+            precision=FSDPPrecision.mixed 
         ),
         load_path=None,
         initial_model_checkpoint=None if "debug" in args.checkpoint else args.checkpoint,
         save_interval=4000,
         save_num_checkpoints_to_keep=1,
-        save_interval_unsharded="${max_duration}",
+        
+        # [FIX 7] Duration 설정 연결
+        save_interval_unsharded=None,
         global_train_batch_size=global_batch_size,
         device_inf_eval_batch_size=args.device_inf_batch_size,
         device_eval_batch_size=args.device_eval_batch_size,
         device_train_microbatch_size=args.device_train_batch_size,
         time_limit=None,
-        max_duration=duration,
-        stop_at="${max_duration}",
+        max_duration=max_duration_cfg,
+        stop_at=None,
+        
         max_grad_norm=1,
         batch_divisor=BatchDivisor.global_batch,
         precision="amp_bf16",

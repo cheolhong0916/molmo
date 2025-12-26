@@ -1077,6 +1077,8 @@ class RootSizeMixture(BaseConfig):
 class DataConfig(BaseConfig):
     """Configuration for a dataset to train or evaluate on"""
 
+    paths: Optional[str] = None
+
     dataset: Optional[str] = None
     """Dataset name, will be used int `get_dataset_by_name`"""
 

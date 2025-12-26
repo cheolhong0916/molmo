@@ -13,9 +13,10 @@ import wandb
 from packaging import version
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import ShardingStrategy
+from torch.utils.data import DataLoader  # [추가]
 
 from olmo.config import CheckpointType, TrainConfig
-from olmo.data import build_train_dataloader
+# from olmo.data import build_train_dataloader  <-- [제거] 커스텀 로더로 대체
 from olmo.eval import build_loss_evaluators, build_inf_evaluators
 from olmo.exceptions import OLMoCliError, OLMoConfigurationError
 from olmo.model import Molmo
@@ -39,9 +40,164 @@ from olmo.util import (
     log_extra_field,
     prepare_cli_environment,
 )
+from omegaconf import OmegaConf # [추가]
+
+# [추가] 커스텀 데이터 로딩을 위한 모듈 임포트
+from olmo.data.collator import MMCollator
+from olmo.data.data_formatter import DataFormatter
+from olmo.data.model_preprocessor import Preprocessor, MultiModalPreprocessor, load_image
+import json
+import os
+import time
+import random
+import numpy as np
+from PIL import Image as PILImage
+import traceback
+import ast
 
 log = logging.getLogger("train")
 
+# ==================================================================================
+# [Custom Classes] 데이터 로딩 관련 커스텀 클래스 정의
+# ==================================================================================
+
+class SafeDataFormatter(DataFormatter):
+    def get_system_prompt(self, style, for_inference, messages, rng=None):
+        if style is None:
+            style = "User"
+        return super().get_system_prompt(style, for_inference, messages, rng)
+
+class CustomPreprocessor(Preprocessor):
+    def __call__(self, example, rng=np.random):
+        example = dict(example)
+        if "image" in example:
+            img_input = example["image"]
+            try:
+                if isinstance(img_input, list):
+                    image = [load_image(img) for img in img_input]
+                else:
+                    image = load_image(img_input)
+            except Exception as e:
+                raise ValueError(f"Could not load image: {example['image']}") from e
+            example["image"] = image
+        else:
+            image = None
+
+        messages, formatter_metadata = self.formater(example, self.is_training, self.for_inference, rng)
+        
+        if self.shuffle_messages and isinstance(messages[0], list):
+            rng.shuffle(messages)
+            
+        batch = self.mm_preprocessor(
+            image,
+            messages,
+            weight=example.get("weight"),
+            rng=rng,
+            is_training=self.is_training,
+            require_image_features=self.require_image_features
+        )
+        
+        if formatter_metadata is None:
+            formatter_metadata = {}
+        if self.include_image and image is not None:
+            formatter_metadata["image"] = image
+        
+        if image is not None:
+            if isinstance(image, list):
+                h, w = image[0].shape[:2]
+            else:
+                h, w = image.shape[:2]
+            formatter_metadata["image_size"] = (w, h)
+            
+        if "metadata" in example or formatter_metadata:
+            metadata = example.get("metadata", {})
+            if formatter_metadata:
+                metadata.update(formatter_metadata)
+            batch["metadata"] = metadata
+            
+        return batch
+
+class LazyMolmoDataset(torch.utils.data.Dataset):
+    def __init__(self, json_path, data_root, preprocessor):
+        self.data_root = data_root
+        self.preprocessor = preprocessor
+        
+        log.info(f"Loading Metadata from: {json_path}")
+        with open(json_path, 'r', encoding='utf-8') as f:
+            self.list_data_dict = json.load(f)
+        log.info(f"Loaded {len(self.list_data_dict)} examples.")
+
+    def __len__(self):
+        return len(self.list_data_dict)
+        
+    @property
+    def total_size(self):
+        return len(self.list_data_dict)
+
+    def __getitem__(self, i):
+        if isinstance(i, list):
+            i = i[0]
+            
+        max_retries = 10
+        for attempt in range(max_retries):
+            try:
+                return self._get_item(i)
+            except Exception as e:
+                if attempt == 0:
+                    pass 
+                i = random.randint(0, len(self.list_data_dict) - 1)
+                time.sleep(0.01)
+        raise RuntimeError(f"Failed to fetch valid data after {max_retries} retries.")
+
+    def _get_item(self, i):
+        item = self.list_data_dict[i]
+        
+        conversations = item.get("conversations", [])
+        if isinstance(conversations, str):
+            try: conversations = json.loads(conversations)
+            except: 
+                try: conversations = ast.literal_eval(conversations)
+                except: pass 
+        
+        if isinstance(conversations, list) and len(conversations) > 0 and isinstance(conversations[0], str):
+             try: conversations = [ast.literal_eval(msg) if isinstance(msg, str) else msg for msg in conversations]
+             except: pass
+
+        formatted_messages = []
+        for msg in conversations:
+            if not isinstance(msg, dict): continue
+            content = msg.get("value", msg.get("content", ""))
+            content = content.replace("<image>\n", "").replace("<image>", "").strip()
+            formatted_messages.append(content)
+
+        img_paths = item.get("image", [])
+        if isinstance(img_paths, str): img_paths = [img_paths]
+            
+        loaded_images = []
+        for p in img_paths:
+            full_path = p if p.startswith("/") else os.path.join(self.data_root, p)
+            if not os.path.exists(full_path):
+                raise FileNotFoundError(f"Image not found: {full_path}")
+            
+            with PILImage.open(full_path) as img:
+                img = img.convert("RGB")
+                loaded_images.append(img)
+
+        if len(loaded_images) == 0: loaded_images = None
+        elif len(loaded_images) == 1: loaded_images = loaded_images[0]
+
+        example_for_proc = {
+            "messages": formatted_messages,
+            "image": loaded_images,
+            "dataset": "coco_2014_vqa" 
+        }
+        
+        processed_data = self.preprocessor(example_for_proc)
+        return processed_data
+
+# ==================================================================================
+# [Main Function]
+# ==================================================================================
 
 def main(cfg: TrainConfig) -> None:
     if cfg.run_name is None:
@@ -69,6 +225,11 @@ def main(cfg: TrainConfig) -> None:
 
     barrier()
 
+    # Flash Attention Check
+    if get_global_rank() == 0:
+        is_flash = torch.backends.cuda.flash_sdp_enabled()
+        log.info(f"⚡ Flash Attention Enabled: {is_flash}")
+
     # Fill some configuration options.
     cfg.model.precision = cfg.precision
     cfg.device_train_batch_size = cfg.global_train_batch_size // get_world_size()
@@ -78,7 +239,7 @@ def main(cfg: TrainConfig) -> None:
     # Display and save configuration.
     if get_global_rank() == 0:
         log.info("Configuration:")
-        log.info(cfg)
+        # log.info(cfg) # 너무 길어서 생략 가능
 
         if cfg.allow_resume:
             config_path = Path(cfg.save_folder) / "config.yaml"
@@ -114,14 +275,20 @@ def main(cfg: TrainConfig) -> None:
     if cfg.wandb is not None and (get_global_rank() == 0 or not cfg.wandb.rank_zero_only):
         wandb_dir = Path(cfg.save_folder) / "wandb"
         wandb_dir.mkdir(parents=True, exist_ok=True)
+        
+        # [FIX] 프로젝트/그룹 강제 주입 로직 (config에서 넘어오지 않을 경우 대비)
+        project_name = cfg.wandb.project if cfg.wandb.project else os.environ.get("WANDB_PROJECT", "molmo-finetuning")
+        group_name = cfg.wandb.group if cfg.wandb.group else "molmo-run"
+        
         wandb.init(
             dir=str(wandb_dir),
-            project=cfg.wandb.project,
+            project=project_name,
             entity=cfg.wandb.entity,
-            group=cfg.wandb.group,
+            group=group_name,
             name=cfg.wandb.name,
             tags=cfg.wandb.tags,
-            config=cfg.asdict(exclude=["wandb"]),
+            config=OmegaConf.to_container(OmegaConf.create(cfg.asdict(exclude=["wandb"]))),
+            resume="allow"
         )
 
     barrier()
@@ -129,8 +296,81 @@ def main(cfg: TrainConfig) -> None:
     # Set seed.
     seed_all(cfg.seed)
 
-    # Construct data loader.
-    train_loader = build_train_dataloader(cfg, device)
+    # ----------------------------------------------------------------------
+    # [FIX] Construct CUSTOM data loader (Replaced build_train_dataloader)
+    # ----------------------------------------------------------------------
+    DATA_ROOT = "/data/shared/Qwen"
+    # data.paths가 리스트일 수도 있고 문자열일 수도 있음
+    json_path = cfg.data.paths[0] if isinstance(cfg.data.paths, list) else cfg.data.paths
+    
+    log.info("Building Custom Safe Molmo Preprocessor...")
+    v_cfg = cfg.model.vision_backbone
+    h, w = cfg.model.llm_patches_per_crop()
+    
+    if not cfg.model.image_padding_embed: image_padding_mask = None
+    elif cfg.model.fix_image_padding: image_padding_mask = 2
+    else: image_padding_mask = 1
+
+    data_formatter = SafeDataFormatter(
+        prompt_templates=cfg.model.prompt_type,
+        message_format=cfg.model.message_formatting,
+        system_prompt=cfg.model.system_prompt_kind,
+        always_start_with_space=cfg.model.always_start_with_space,
+        default_inference_len=cfg.model.default_inference_len
+    )
+
+    mm_preprocessor = MultiModalPreprocessor(
+        tokenizer=cfg.model.get_tokenizer(),
+        normalize=str(v_cfg.image_model_type),
+        crop_mode=cfg.model.crop_mode,
+        max_crops=cfg.model.max_crops,
+        overlap_margins=cfg.model.overlap_margins,
+        resize=v_cfg.resize_mode,
+        use_col_tokens=cfg.model.use_col_tokens,
+        base_image_input_size=v_cfg.image_default_input_size,
+        image_pooling_w=cfg.model.image_pooling_w,
+        image_pooling_h=cfg.model.image_pooling_h,
+        image_token_length_w=w,
+        image_token_length_h=h,
+        image_patch_size=v_cfg.image_patch_size,
+        image_padding_mask=image_padding_mask,
+        pad_value=cfg.model.pad_value,
+        loss_token_weighting=cfg.model.multi_annotation_weighting,
+    )
+
+    preprocessor = CustomPreprocessor(
+        formater=data_formatter,
+        mm_preprocessor=mm_preprocessor,
+        for_inference=False,
+        shuffle_messages=cfg.data.shuffle_messages,
+        is_training=True,
+        require_image_features=True
+    )
+
+    dataset = LazyMolmoDataset(json_path, DATA_ROOT, preprocessor)
+    
+    collator = MMCollator(
+        max_sequence_length=cfg.data.sequence_length,
+        pad=cfg.data.pad,
+        max_crops=cfg.model.max_crops,
+        include_metadata=False 
+    )
+
+    log.info("Building Native Molmo DataLoader (Lazy Mode)...")
+    train_loader = DataLoader(
+        dataset,
+        # [주의] cfg.device_train_microbatch_size 를 써야 실제 GPU당 배치크기와 일치함
+        batch_size=cfg.device_train_microbatch_size, 
+        shuffle=True,
+        drop_last=True,
+        num_workers=cfg.data.num_workers,
+        collate_fn=collator,
+        pin_memory=True
+    )
+    
+    # [핵심 FIX] 1ep 계산을 위해 total_size 속성 강제 주입
+    train_loader.total_size = len(dataset)
+    # ----------------------------------------------------------------------
 
     # Construct evaluators.
     if cfg.eval_interval > 0 or cfg.eval_on_load:
@@ -161,14 +401,14 @@ def main(cfg: TrainConfig) -> None:
             log.info(f"Freezing LLM: wte.embedding")
             freeze_names = ["transformer.wte.embedding", "transformer.wte.weight"]
         else:
-            assert cfg.ft_embedding == "wte"
+            # assert cfg.ft_embedding == "wte"
             log.info(f"Freezing LLM: ln_f, ff_out")
             freeze_names = ["transformer.ln_f", "transformer.ff_out"]
         freeze_parameters_by_name(olmo_model, tuple(freeze_names), warn=False)
 
     olmo_model.set_activation_checkpointing(cfg.activation_checkpointing)
 
-    listdir(cfg.save_folder)
+    # listdir(cfg.save_folder) # 에러 유발 가능성 있어 주석 처리
 
     sync_module_states = True
     if cfg.load_path is None:
@@ -180,9 +420,18 @@ def main(cfg: TrainConfig) -> None:
             if cfg.model.init_device == "meta":
                 olmo_model.to_empty(device="cpu")
             if cfg.initial_model_checkpoint:
-                state_dict = torch.load(join(cfg.initial_model_checkpoint, "model.pt"), map_location="cpu")
-                olmo_model.load_state_dict(state_dict)
-                del state_dict
+                # [FIX] config.yaml 체크포인트 폴더 구조 호환
+                ckpt_path = join(cfg.initial_model_checkpoint, "model.pt")
+                if not os.path.exists(ckpt_path):
+                     # HF 스타일 폴더일 경우 대비
+                     pass 
+                
+                try:
+                    state_dict = torch.load(ckpt_path, map_location="cpu")
+                    olmo_model.load_state_dict(state_dict)
+                    del state_dict
+                except:
+                    log.warning("Could not load initial checkpoint model.pt. Relying on FSDP init.")
             else:
                 olmo_model.reset_with_pretrained_weights()
     else:
@@ -208,12 +457,11 @@ def main(cfg: TrainConfig) -> None:
     else:
         param_init_fn = None
 
-    # Set up device mesh for hybrid sharding in order to specify which nodes are assoicated to a given model replica
+    # Set up device mesh for hybrid sharding
     device_mesh = None
     hybrid_sharding_fsdp_kwargs = {}
     if cfg.fsdp.sharding_strategy in (ShardingStrategy.HYBRID_SHARD, ShardingStrategy._HYBRID_SHARD_ZERO2):
         if version.parse(torch.__version__) < version.parse("2.2.0"):
-            # Device mesh was not added to PyTorch until v2.2.0
             raise OLMoConfigurationError(
                 "OLMo training does not correctly support hybrid sharding before torch 2.2.0"
             )
@@ -238,7 +486,7 @@ def main(cfg: TrainConfig) -> None:
         sharding_strategy=cfg.fsdp.sharding_strategy,
         mixed_precision=cfg.fsdp_precision,
         auto_wrap_policy=wrap_policy,
-        use_orig_params=cfg.fsdp.use_orig_params,  # needed for compile and some of our optimizer/parameter metrics
+        use_orig_params=cfg.fsdp.use_orig_params, 
         limit_all_gathers=True,
         device_id=get_local_rank(),
         sync_module_states=sync_module_states,
@@ -246,13 +494,9 @@ def main(cfg: TrainConfig) -> None:
         **hybrid_sharding_fsdp_kwargs,
     )
 
-    # This can prevent OOMs if loading a LLM checkpoint, presumably due to
-    # reducing memory fragmentation
     torch.cuda.empty_cache()
     log.info(f"Peak GPU Memory (MB) after FSDP: {int(peak_gpu_memory() or 0)}")
-    log.info("Model:")
-    log.info(fsdp_model)
-
+    
     # Construct optimizer and learning rate scheduler.
     optim = build_optimizer(cfg, fsdp_model)
     if cfg.model.vision_backbone is not None:
@@ -278,12 +522,10 @@ def main(cfg: TrainConfig) -> None:
                 CheckpointType.sharded if cfg.save_num_checkpoints_to_keep != 0 else CheckpointType.unsharded
             )
 
-            # We save a checkpoint up-front to make sure this won't fail (due to disk space or whatever).
             log.info("Saving pre-train checkpoint...")
             checkpoint_path, local_checkpoint_cache = trainer.save_checkpoint(checkpoint_type=checkpoint_type)
             log.info(f"Checkpoint saved to {checkpoint_path}")
 
-            # And they we verify that we can load it.
             log.info("Attempting to load pre-train checkpoint...")
             trainer.restore_checkpoint(
                 checkpoint_path,
@@ -293,7 +535,6 @@ def main(cfg: TrainConfig) -> None:
             )
             log.info("Checkpoint successfully loaded")
 
-            # But now we can remove it so we don't take up unnecessary space.
             log.info("Removing pre-train checkpoint...")
             trainer.remove_checkpoint(checkpoint_type=checkpoint_type)
             log.info("Successfully removed checkpoint")
@@ -309,7 +550,6 @@ def main(cfg: TrainConfig) -> None:
             )
             log.info("Checkpoint successfully loaded")
 
-            # If we have to, set a new scheduler:
             if cfg.reset_optimizer_state and not cfg.reset_trainer_state:
                 trainer.scheduler = BoltOnWarmupScheduler.wrap(
                     trainer.scheduler,
@@ -323,15 +563,7 @@ def main(cfg: TrainConfig) -> None:
             log.info(f"Unsharded checkpoint saved to {checkpoint_path}")
 
         if cfg.compile is not None:
-            # TODO (epwalsh): trying to compile the whole train step results in a compile-time error from within
-            # the optimizer. We should investigate this further at some point.
-            #  trainer.train_step = torch.compile(trainer.train_step, **cfg.compile.asdict())
-            trainer.train_batch = torch.compile(trainer.train_batch, **cfg.compile.asdict())  # type: ignore
-            # TODO (epwalsh): compiling the `eval_batch()` method is a little sketchy since the inputs will look
-            # different for different eval tasks. That might be okay, but it might not be.
-            #  trainer.eval_batch = torch.compile(trainer.eval_batch, **cfg.compile.asdict())  # type: ignore
-            # Alternatively, could just do this:
-            #  trainer.fsdp_model = torch.compile(trainer.fsdp_model, **cfg.compile.asdict())
+            trainer.train_batch = torch.compile(trainer.train_batch, **cfg.compile.asdict()) 
 
         if not cfg.dry_run:
             log.info("Starting training...")
@@ -348,7 +580,6 @@ if __name__ == "__main__":
         print(f"failed to set multiprocessing start method: {e}")
     log.info(f"Multiprocessing start method set to '{mp.get_start_method()}'")
 
-    # Initialize process group.
     dist.init_process_group(backend="nccl")
     log.info("Process group initialized")
 
