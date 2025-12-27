@@ -4,6 +4,19 @@ from pathlib import Path
 from typing import Union, cast
 
 import torch
+
+# =============================================================================
+# [FIX] Default weights_only True -> False
+# =============================================================================
+if hasattr(torch, 'load'):
+    _original_load = torch.load
+    def _unsafe_load_wrapper(*args, **kwargs):
+        if 'weights_only' not in kwargs:
+            kwargs['weights_only'] = False
+        return _original_load(*args, **kwargs)
+    torch.load = _unsafe_load_wrapper
+# =============================================================================
+
 from omegaconf import OmegaConf as om
 
 from olmo.checkpoint import (
@@ -66,6 +79,7 @@ def main(
     else:
         raise NotImplementedError(sharded_checkpoint_type)
 
+    # 이 함수 내부에서 torch.load가 호출될 때 위에서 패치한 wrapper가 작동함
     model_state_dict, optim_state_dict, trainer_state_dict = checkpointer.unshard_checkpoint(
         input_dir,
         load_optimizer_state=not model_only,

@@ -1,54 +1,28 @@
 #!/bin/bash
 
-# ==================================================================
-# [Step 0] 기존 프로세스 클린업
-# ==================================================================
-echo "🧹 Killing previous processes..."
-pkill -9 python
-pkill -9 torchrun
-sleep 3
 
-# ==================================================================
-# [Step 1] WandB 강력 연결 (API Key 직접 입력)
-# ==================================================================
-echo "=================================================================="
-echo "🔑 WandB 연결 설정 (사이트에서 API Key를 복사해오세요)"
-echo "   주소: https://wandb.ai/authorize"
-echo "   (이미 로그인되어 있어도 확실한 연결을 위해 입력을 권장합니다)"
-echo "   (입력 없이 엔터를 치면 기존 로그인 정보를 시도합니다)"
-echo "=================================================================="
-read -s -p "Paste WandB API Key: " WANDB_KEY_INPUT
-echo ""
-
-if [ ! -z "$WANDB_KEY_INPUT" ]; then
-    export WANDB_API_KEY=$WANDB_KEY_INPUT
-    echo "✅ API Key exported to environment variables."
-else
-    echo "⚠️  No key input. Trying to use cached login credential."
-fi
-
-# [필수] 온라인 모드 강제 및 프로젝트 설정
+# Force online mode and set project
 export WANDB_MODE="online"
 export WANDB_PROJECT="molmo-finetuning"
-# export WANDB_ENTITY="사용자명"  # 필요시 주석 해제 후 입력
+# export WANDB_ENTITY="your_username"
 
 # ==================================================================
-# [Step 2] 8-GPU 풀파워 설정
+# [Step 2] 8-GPU Full Power Setup
 # ==================================================================
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 NUM_GPUS=8
 
-# 포트 자동 설정
+# Auto-select random unused port
 while true; do
     MASTER_PORT=$(( ((RANDOM<<15)|RANDOM) % 40000 + 20000 ))
     (echo >/dev/tcp/localhost/$MASTER_PORT) >/dev/null 2>&1
     if [ $? -ne 0 ]; then
-        echo "✅ Selected unique port: $MASTER_PORT"
+        echo "Selected unique port: $MASTER_PORT"
         break
     fi
 done
 
-# 메모리 최적화
+# Memory optimization env vars
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 export NCCL_P2P_DISABLE=1
 export NCCL_IB_DISABLE=1
@@ -81,18 +55,15 @@ for item in "${datasets[@]}"; do
     alias="${item##*::}"
     
     echo "=================================================================="
-    echo "🚀 Starting Training for: $alias"
-    echo "📂 Dataset: $filename"
-    echo "🎮 GPUs: 8 (Full Sharding)"
-    echo "⚡ Batch Size: 8 (Device) / 128 (Global)"
+    echo "Starting Training for: $alias"
+    echo "Dataset: $filename"
+    echo "GPUs: 8 (Full Sharding)"
+    echo "Batch Size: 8 (Device) / 128 (Global)"
     echo "=================================================================="
 
     SAVE_FOLDER="$OUTPUT_ROOT/$alias"
 
-    # [핵심 변경]
-    # --device_train_batch_size=8 (기존 4에서 2배 증가 -> 메모리 약 68GB 예상)
-    # --wandb.entity=null (명시적 null 처리)
-    
+    # Training Command
     PYTHONPATH=. torchrun \
         --nproc-per-node=$NUM_GPUS \
         --master_port=$MASTER_PORT \
@@ -114,9 +85,40 @@ for item in "${datasets[@]}"; do
         --device_train_batch_size=8 \
         --global_batch_size=128
 
-    echo "✅ Finished: $alias"
+    echo "Training Finished: $alias"
+    
+    # ------------------------------------------------------------------
+    # [Step 3] Automatic Unsharding (Consolidate Checkpoint)
+    # ------------------------------------------------------------------
+    echo "Starting unsharding process for $alias..."
+
+    # Find the latest checkpoint directory (e.g., step624) inside the save folder
+    # Sort by version number to get the last step
+    LATEST_CHECKPOINT=$(find "$SAVE_FOLDER" -maxdepth 1 -name "step*" -type d | sort -V | tail -n 1)
+
+    if [ -z "$LATEST_CHECKPOINT" ]; then
+        echo "Error: No checkpoint directory found in $SAVE_FOLDER. Skipping unshard."
+    else
+        UNSHARD_OUTPUT="$SAVE_FOLDER/unsharded"
+        mkdir -p "$UNSHARD_OUTPUT"
+        
+        echo "Found checkpoint: $LATEST_CHECKPOINT"
+        echo "Unsharding to: $UNSHARD_OUTPUT"
+        
+        # Execute unsharding script
+        python scripts/unshard.py "$LATEST_CHECKPOINT" "$UNSHARD_OUTPUT" --type torch_legacy
+        
+        if [ $? -eq 0 ]; then
+            echo "Unsharding completed successfully."
+        else
+            echo "Error: Unsharding failed."
+        fi
+    fi
+    # ------------------------------------------------------------------
+
     echo ""
+    # Brief pause before next dataset
     sleep 30
 done
 
-echo "🎉 All jobs completed."
+echo "All jobs completed."

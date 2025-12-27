@@ -97,7 +97,6 @@ if __name__ == "__main__":
     parser.add_argument("--device_inf_batch_size", default=4, type=int)
     parser.add_argument("--device_train_batch_size", default=4, type=int)
     
-    # [FIX 1] max_duration 인자 추가 (쉘 스크립트의 1ep 설정을 받기 위함)
     parser.add_argument("--max_duration", default="1ep", type=str)
 
     args, other_args = parser.parse_known_args()
@@ -147,7 +146,6 @@ if __name__ == "__main__":
             ], 0.35]
         ]
     elif args.mixture == "general_finetune":
-        # [최적화] 평가 태스크 비활성화 (학습 속도 향상)
         eval_tasks = [] 
         tasks = [["train", ["pixmo_ask_model_anything"], 1.0]]
     else:
@@ -181,8 +179,6 @@ if __name__ == "__main__":
         inf_eval_interval = 2000
         eval_interval = 2000
         
-        # [FIX 2] 하드코딩된 duration = 30000 삭제 및 CLI 인자 연결
-        # duration = 30000  <-- 이 코드가 11에폭 뺑뺑이의 원인이었음
         max_duration_cfg = args.max_duration 
         
         model_init = args.checkpoint
@@ -193,7 +189,7 @@ if __name__ == "__main__":
 
         eval_subset_batches = eval_examples//(args.device_eval_batch_size*get_world_size())
         logging.info(f"Setting eval subset batches to {eval_subset_batches}")
-        if eval_subset_batches == 0: eval_subset_batches = 1 # 안전장치
+        if eval_subset_batches == 0: eval_subset_batches = 1
 
     # Fine-tuning settings
     model_cfg.residual_dropout = 0.1
@@ -203,7 +199,6 @@ if __name__ == "__main__":
     model_cfg.system_prompt_kind = "demo_or_style"
     model_cfg.multi_annotation_weighting = "root_subsegments"
 
-    # [FIX 3] Flash Attention 강제 활성화 (A100 속도 최적화 필수)
     model_cfg.attention_type = "sdpa"
 
     root_size_mixture: List[RootSizeMixture] = []
@@ -231,7 +226,7 @@ if __name__ == "__main__":
         dry_run=False,
         wandb=None if debug else WandbConfig(
             name="${run_name}",
-            # [FIX 4] WandB 설정 명시화 (로그 누락 방지)
+            # [FIX 4] WandB setting
             project="molmo-finetuning",
             group="molmo-8gpu-run",
             entity=None,
@@ -248,7 +243,7 @@ if __name__ == "__main__":
             split="train",
             drop_last=True,
             sequence_length=args.seq_len,
-            # [FIX 5] 데드락 방지를 위해 num_workers=0 설정
+            # [FIX 5] num_workers=0 for avoiding deadlock
             num_workers=0, 
             pad="to_max",
             shuffle_messages=True,
@@ -285,7 +280,7 @@ if __name__ == "__main__":
         fsdp=FSDPConfig(
             use_orig_params=True,
             wrapping_strategy=FSDPWrapStrategy.by_block_and_size,
-            # [FIX 6] Mixed Precision 설정 (메모리 절약)
+            # [FIX 6] Mixed Precision setting for saving memory
             precision=FSDPPrecision.mixed 
         ),
         load_path=None,
@@ -293,7 +288,7 @@ if __name__ == "__main__":
         save_interval=4000,
         save_num_checkpoints_to_keep=1,
         
-        # [FIX 7] Duration 설정 연결
+        # [FIX 7] Duration setting
         save_interval_unsharded=None,
         global_train_batch_size=global_batch_size,
         device_inf_eval_batch_size=args.device_inf_batch_size,
